@@ -4,10 +4,10 @@
 # 与服务器版 docker-compose.yml 的差异：
 #   1. 不含 nginx 边缘入口：本地页面走各项目自己的 dev server，不需要统一入口；
 #      服务器版 nginx 依赖 yjxai.cloud 证书与宿主机 /var/www/yjxai，本机跑不起来。
-#   2. MySQL / Redis / Qdrant 端口绑定到 127.0.0.1 常规端口，
+#   2. MySQL / Redis / Qdrant / Kafka 端口绑定到 127.0.0.1 常规端口，
 #      宿主机上直接跑的项目（IDEA 里的 Spring Boot、pnpm dev）可直连。
 #   3. 仍然挂在 infra-net 上并保留服务别名，
-#      容器化的项目照旧用 mysql:3306 / redis:6379 / qdrant:6333 访问。
+#      容器化的项目照旧用 mysql:3306 / redis:6379 / qdrant:6333 / kafka:9092 访问。
 #
 # 用法：
 #   docker network create infra-net        # 仅首次（已存在会提示，忽略即可）
@@ -28,7 +28,7 @@ x-logging: &default-logging
     max-file: "3"
 
 # infra-net 为外部共享网络：本地项目以自己的 compose 以 external 方式加入，
-# 通过服务别名（mysql / redis / qdrant）互相访问。
+# 通过服务别名（mysql / redis / qdrant / kafka）互相访问。
 networks:
   infra-net:
     external: true
@@ -38,6 +38,7 @@ volumes:
   mysql_data:
   redis_data:
   qdrant_data:
+  kafka_data:
 
 services:
   # -------------------------------------------------------------------
@@ -115,4 +116,47 @@ services:
       infra-net:
         aliases:
           - qdrant                      # 其它项目连 qdrant:6333
+    logging: *default-logging
+
+  # -------------------------------------------------------------------
+  # Kafka（KRaft 单节点，无 ZooKeeper）：事件总线（ForgeAI Outbox 等使用）
+  # -------------------------------------------------------------------
+  kafka:
+    image: apache/kafka:3.9.1
+    container_name: infra-kafka
+    restart: unless-stopped
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      # 双监听器：INTERNAL 给 infra-net 内容器（kafka:9092），
+      # EXTERNAL 给宿主机回环（127.0.0.1:9092）；避免同一 broker 对外宣告错误地址。
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:19092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://127.0.0.1:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      # 单节点副本因子只能为 1，否则内部 topic 创建失败
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "127.0.0.1:9092:19092"             # 宿主机项目直连（仅本机回环）
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      infra-net:
+        aliases:
+          - kafka                       # 其它项目连 kafka:9092
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
     logging: *default-logging

@@ -13,7 +13,7 @@
 | 服务器 | 腾讯云轻量应用服务器，4 核 4GB，Ubuntu 24.04 + Docker 29 |
 | 公网 IP | `115.159.84.51` |
 | 域名 | `yjxai.cloud`（已 ICP 备案，A 记录已指向服务器） |
-| 共享基础设施 | `/opt/infra`，含边缘 nginx + MySQL 8.4 + Redis 8 + Qdrant v1.19.0 |
+| 共享基础设施 | `/opt/infra`，含边缘 nginx + MySQL 8.4 + Redis 8 + Qdrant v1.19.0 + Kafka 3.9.1（KRaft 单节点） |
 | 共享网络 | `infra-net`（external，所有项目挂在这张网上） |
 | 部署用户 | `deploy`（已加入 docker 组，拥有 `/var/www/yjxai` 与 `/opt/infra`） |
 | 部署私钥 | 本地 `~/.ssh/yjxai_deploy`（GitHub Actions 也用同一把） |
@@ -35,13 +35,14 @@
                     ┌─────────┴──────────┐
                     │   infra-net（共享）  │
                     │  mysql / redis /    │
-                    │  qdrant（仅内网）    │
+                    │  qdrant / kafka     │
+                    │   （仅内网）         │
                     └────────────────────┘
 ```
 
 关键点：
 
-- **MySQL / Redis / Qdrant 不映射宿主机端口**，只在 `infra-net` 内网可达。
+- **MySQL / Redis / Qdrant / Kafka 不映射宿主机端口**，只在 `infra-net` 内网可达。
 - 业务容器**不得映射任何宿主机端口**（80/443 已被 nginx 占用）。
 - 云防火墙只放行 `22` / `80` / `443`。
 
@@ -50,10 +51,10 @@
 1. **不要重启或重建 `/opt/infra`**。它是所有项目共用的；重启 MySQL/Redis 会中断全部在线项目。
 2. **不要修改共享 MySQL 的 root、不要复用 root 建库**。每个项目独立 database + 独立账号。
 3. **不要提交任何密码到 git**。密码只存在于服务器的 `.env`（不提交）与 GitHub Secrets。
-4. **不要放行云防火墙的 `3306` / `6379` / `6333` / `2375`**。
+4. **不要放行云防火墙的 `3306` / `6379` / `6333` / `9092` / `2375`**。
 5. **不要执行 `docker system prune -a`**，会删掉其它项目的镜像。
 6. 二进制/数据只在服务器落地；服务器上不构建源码（CI 构建好镜像再 pull）。
-7. 每个项目使用**独立的 Redis key 前缀**与**独立的 Qdrant collection 前缀**。
+7. 每个项目使用**独立的 Redis key 前缀**、**独立的 Qdrant collection 前缀**与**独立的 Kafka topic 前缀 / consumer group**。
 
 ## 四、目录与命名约定
 
@@ -126,6 +127,7 @@ services:
       MYSQL_PASSWORD: ${MYSQL_PASSWORD}
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       QDRANT_URL: http://qdrant:6333
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     networks:
       infra-net:
         aliases:
@@ -229,7 +231,8 @@ docker logs -f <project>-api
 
 ## 八、备份与数据
 
-数据都在 named volume（`mysql_data` / `redis_data` / `qdrant_data`）：
+数据都在 named volume（`mysql_data` / `redis_data` / `qdrant_data` / `kafka_data`）；
+Kafka 主要承载可从 MySQL Outbox 重放的派生事件，通常无需单独备份：
 
 ```bash
 cd /opt/infra
@@ -248,7 +251,8 @@ docker compose exec -T mysql mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" <project>
 2. **certbot 续期有"假卡死"**。非交互环境下它会先随机睡 0~8 分钟再动手，只打印一行 `Non-interactive renewal: random delay of ...`，之后长时间无输出属正常设计。手工演练时加 `--no-random-sleep-on-renew`；cron 任务保持默认。
 3. **Web 终端里粘贴 heredoc（`<< 'EOF'`）可能因换行被压缩而失败**，改用单行 `echo` 或 `printf`。
 4. **服务器 SSH 有登录保护**（本机直连会弹微信扫码）。GitHub Actions 走密钥不受影响；运维时需要人工扫码。
-5. **4GB 内存**，基础设施空载约数百 MB；新项目上线前先 `free -h` 看余量，必要时先给 swap 扩容。
+5. **4GB 内存**，基础设施空载约数百 MB（Kafka 已通过 `KAFKA_HEAP_OPTS` 限制堆为 256m~512m）；新项目上线前先 `free -h` 看余量，必要时先给 swap 扩容。
+   - 给已运行的 `/opt/infra` 增量加 Kafka：同步新版 `docker-compose.yml` 后执行 `docker compose up -d --no-deps kafka`，不要 `docker compose restart` 或重建其它基础设施容器。
 6. **证书目录权限**：`certbot/conf` 是 `700 root:root`，`deploy` 用户 `ls` 会 Permission denied 属正常（nginx 容器内是 root，能正常读）。
 7. **nginx 容器只读挂载了 conf.d**，容器内 `nginx -s reload` 是生效的，但配置文件要用宿主机编辑器改。
 

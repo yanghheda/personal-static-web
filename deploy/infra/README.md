@@ -1,6 +1,6 @@
 # 基础设施层部署说明（infra）
 
-服务器部署位置：`/opt/infra`。由「边缘 nginx + MySQL + Redis + Qdrant」组成，是所有业务项目共享的基础设施。
+服务器部署位置：`/opt/infra`。由「边缘 nginx + MySQL + Redis + Qdrant + Kafka」组成，是所有业务项目共享的基础设施。
 
 - 其它项目**上线到生产**时怎么接入：见 [PRODUCTION.md](./PRODUCTION.md)（可直接整份交给另一个项目/会话）。
 - 本地开发用同目录的 `docker-compose.local.yml`（不含 nginx）：见第十二节，接入细节见 [LOCAL_DEV.md](./LOCAL_DEV.md)。
@@ -13,13 +13,14 @@
 | MySQL  | `mysql:8.4`             | 8.4 LTS，支持到 ~2032     |
 | Redis  | `redis:8-alpine`        | 8.x 最新稳定              |
 | Qdrant | `qdrant/qdrant:v1.19.0` | 最新稳定                  |
+| Kafka  | `apache/kafka:3.9.1`    | KRaft 单节点，事件总线（ForgeAI Outbox 等使用） |
 
 > 选型原则：选「LTS / 稳定线」而非「创新版」，兼顾多项目长期复用。
 > 如需锁死补丁版本，可自行改为如 `mysql:8.4.x`、`redis:8.10-alpine` 的具体 tag。
-> 首次部署前建议先 `docker pull` 一遍，确认 tag 真实存在（尤其 `nginx:1.30-alpine`、`qdrant/qdrant:v1.19.0`）：
+> 首次部署前建议先 `docker pull` 一遍，确认 tag 真实存在（尤其 `nginx:1.30-alpine`、`qdrant/qdrant:v1.19.0`、`apache/kafka:3.9.1`）：
 >
 > ```bash
-> docker pull nginx:1.30-alpine && docker pull mysql:8.4 && docker pull redis:8-alpine && docker pull qdrant/qdrant:v1.19.0
+> docker pull nginx:1.30-alpine && docker pull mysql:8.4 && docker pull redis:8-alpine && docker pull qdrant/qdrant:v1.19.0 && docker pull apache/kafka:3.9.1
 > ```
 
 ## 一、服务器初始化（首次部署，只做一次）
@@ -125,7 +126,7 @@ docker compose up -d
 
 # 6. 查看状态
 docker compose ps
-docker compose logs -f nginx     # 或 mysql / redis / qdrant
+docker compose logs -f nginx     # 或 mysql / redis / qdrant / kafka
 ```
 
 ## 四、HTTPS 证书（Let's Encrypt，免费）
@@ -189,11 +190,12 @@ docker run --rm -v /opt/infra/certbot/conf:/etc/letsencrypt -v /opt/infra/certbo
 ## 五、验证
 
 ```bash
-docker compose ps                                                      # 四个容器都应为 running / healthy
+docker compose ps                                                      # 五个容器都应为 running / healthy
 docker compose exec mysql mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "SELECT VERSION();"
 docker compose exec redis redis-cli -a "$REDIS_PASSWORD" ping          # 返回 PONG
 curl -s http://127.0.0.1/                                              # nginx 返回页面
 docker compose exec qdrant curl -s http://127.0.0.1:6333/healthz       # 返回 ok
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list   # 能连通（新集群为空）
 docker compose exec nginx nginx -t                                     # 配置语法检查
 ```
 
@@ -215,7 +217,7 @@ docker compose exec nginx nginx -t                                     # 配置�
 
 腾讯云控制台 → 轻量应用服务器 → 实例 → 「防火墙」标签页 → 添加规则，放行：`22`、`80`、`443`（协议 TCP，来源 `0.0.0.0/0`，策略「允许」）。
 
-**不要放行** `3306` / `6379` / `6333` / `2375` —— 这些服务只走 Docker 内网。
+**不要放行** `3306` / `6379` / `6333` / `9092` / `2375` —— 这些服务只走 Docker 内网。
 
 > 云防火墙只是「门开不开」，服务器上还得真有服务在监听才通。配完 80/443 仍然访问不了是正常的，部署完 infra 才会通。
 
@@ -239,12 +241,13 @@ networks:
     external: true # 复用已有的共享网络
 ```
 
-业务容器可直接连 `mysql:3306`、`redis:6379`、`qdrant:6333`（密码从各自 `.env` 注入）。
+业务容器可直接连 `mysql:3306`、`redis:6379`、`qdrant:6333`、`kafka:9092`（数据库/Redis/Qdrant 密码从各自 `.env` 注入；
+Kafka 无鉴权，仅内网可达，各项目用独立 topic 前缀与消费组隔离）。
 建议每个项目自建数据库账号，不要直接复用 root。
 
 ## 九、备份
 
-数据都在 named volume（`mysql_data` / `redis_data` / `qdrant_data`）里：
+数据都在 named volume（`mysql_data` / `redis_data` / `qdrant_data` / `kafka_data`）里：
 
 ```bash
 # 备份 MySQL
@@ -273,7 +276,7 @@ fail2ban-client status sshd                               # 封禁情况（需 r
 ## 十二、本地开发：在本机 Docker 上跑一套 infra
 
 服务器上的 `/opt/infra` 供线上使用；本地开发用同目录的 **`docker-compose.local.yml`**，
-它只起 MySQL / Redis / Qdrant 三个数据服务，供本机所有项目共用。
+它只起 MySQL / Redis / Qdrant / Kafka 四个数据服务，供本机所有项目共用。
 
 其它项目如何接入（连接信息、建库建账号、隔离要求、注意事项）见
 [LOCAL_DEV.md](./LOCAL_DEV.md)，该文档可直接整份交给另一个项目/会话。
@@ -283,8 +286,8 @@ fail2ban-client status sshd                               # 封禁情况（需 r
 | 差异点      | 服务器版 `docker-compose.yml` | 本地版 `docker-compose.local.yml`                |
 | ----------- | ----------------------------- | ------------------------------------------------ |
 | nginx 入口  | 有，占用 80/443               | **无**，本地页面走各项目自己的 dev server        |
-| 数据服务端口 | 只在 Docker 内网              | 额外绑定 `127.0.0.1:3306/6379/6333/6334`         |
-| 网络别名    | `mysql` / `redis` / `qdrant`  | 相同，容器化项目无需改配置                       |
+| 数据服务端口 | 只在 Docker 内网              | 额外绑定 `127.0.0.1:3306/6379/6333/6334/9092`     |
+| 网络别名    | `mysql` / `redis` / `qdrant` / `kafka` | 相同，容器化项目无需改配置              |
 | 额外账号    | 无                            | 首次初始化创建 `root@'%'` 与通用开发账号 `dev@'%'` |
 
 ```bash
@@ -306,6 +309,7 @@ docker compose -f docker-compose.local.yml ps
 | Redis                 | `127.0.0.1:6379`                 | `redis:6379`                      |
 | Qdrant REST/Dashboard | `http://127.0.0.1:6333/dashboard` | `http://qdrant:6333`             |
 | Qdrant gRPC           | `127.0.0.1:6334`                 | `qdrant:6334`                     |
+| Kafka                 | `127.0.0.1:9092`（无鉴权）       | `kafka:9092`                      |
 
 账号（首次启动时由 `mysql/initdb.d/01-dev-account.sh` 创建，**仅本地生效**）：
 
